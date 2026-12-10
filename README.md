@@ -24,24 +24,6 @@ This lakehouse rebuilds a two-system CRM/ERP warehouse on Databricks. It lands 6
 
 ## Pipeline Architecture
 
-```text
-CRM CSV + ERP CSV
-        |
-        v
-Immutable Unity Catalog volume: landing/raw
-        |
-        v
-Bronze append-only Delta tables
-        |
-        v
-Silver dbt tables: CRM + ERP cleansing
-        |
-        v
-Gold dbt views: dim_customers + dim_products + fact_sales
-```
-
-The diagram above reflects the deployed data flow: raw source files become batch-protected landing files, append-only Bronze records, reconciled Silver tables, and a governed Gold star schema.
-
 | Pattern / Feature | Application & Impact |
 | :--- | :--- |
 | **Manifest-last landing** | `_manifest.json` is the completion marker; a missing, deleted, or changed file prevents all Bronze loads for the ingest date. |
