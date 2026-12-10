@@ -1,129 +1,145 @@
-# Lakehouse Project (Databricks)
+# Lakehouse Project — Python, Databricks & dbt
 
-This project rebuilds the [SQL Server data warehouse](https://github.com/nasser-kiti/warehouse-project-local) as a lakehouse on Databricks, using the Medallion Architecture.
-
-**Stack**: Python, uv, Databricks(Unity Catalog, Delta Lake, Lakeflow Jobs, Asset Bundles), Airflow 3, dbt
-
-## Overview
-
-An Airflow task uploads the CSV files to a Unity Catalog volume, one write-once folder per source per ingest date, with a checksum manifest written last, then triggers the Lakeflow job by name, passing the ingest date, and waits for it to finish. The Lakeflow job verifies each manifest, then loads the files into Bronze with `COPY INTO`, unchanged apart from ingestion metadata. dbt transforms the data and runs tests on Silver before building the Gold layer. The Gold layer is a star schema (views) with point-in-time products and CRM-mastered customers.
-
-- **Data Architecture**: a lakehouse on **Databricks** and Unity Catalog, organised into landing, Bronze, Silver and Gold layers.
-- **Ingestion**: write-once, checksum-verified landing of source files, orchestrated by **Airflow**.
-- **ELT**: raw data is loaded first, then transformed in the platform with **dbt**.
-- **Orchestration**: Airflow handles getting data into the platform; a **Lakeflow** job (defined as code with Databricks Asset Bundles) runs everything inside it.
-- **Data Quality**: integrity checks before Bronze, and dbt tests that gate each layer.
-
-## Data Architecture
+[![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)](https://www.python.org/) [![Databricks](https://img.shields.io/badge/Databricks-FF3621?logo=databricks&logoColor=white)](https://www.databricks.com/)  [![dbt](https://img.shields.io/badge/dbt-FF694B?logo=dbt&logoColor=white)](https://docs.getdbt.com/)  [![Airflow](https://img.shields.io/badge/Airflow-017CEE?logo=apache-airflow&logoColor=white)](https://airflow.apache.org/)
 
 ![Data architecture diagram](assets/images/arch_diagram.png)
 
-### Specifications
+This lakehouse rebuilds a two-system CRM/ERP warehouse on Databricks. It lands 6 CSV files for a logical ingest date, verifies them by SHA-256, loads immutable Bronze Delta tables, and publishes 18,484 customers and 60,398 order lines through a governed Gold star schema.
 
-- **Data Sources**: two source systems (CRM and ERP) delivered as CSV files.
-- **Raw data is never changed**: landed files are immutable; corrections arrive as new batches.
-- **Reruns are safe**: the same batch is never loaded twice, and Silver deduplicates repeated deliveries.
-- **Data Quality**: data quality issues are resolved in Silver, and tests stop bad data from reaching Gold.
-- **Scope**: Customers are current-state; products keep version history for point-in-time sales analysis.
+- **Data model:** 6 Silver sources feed 2 dimensions and 1 fact; product versions are joined point-in-time to sales.
+- **Failure isolation:** every batch manifest is verified before Bronze SQL runs, and dbt tests gate Silver-to-Gold promotion.
+- **Execution model:** a 2-task Airflow-to-Lakeflow chain retries transient failures and stops at the first contract violation.
 
-## Data Pipeline
+## Implementation Matrix
 
-### Immutability & Idempotency
+| Pillar | Implementation | Codebase Reference |
+| :--- | :--- | :--- |
+| **Landing & contracts** | Config-driven 2-source, 6-file batch contract; manifest written last; SHA-256 pre-flight and rerun checks | [`data_sources.yaml`](src/lakehouse/landing/data_sources.yaml), [`load_volume.py`](src/lakehouse/landing/load_volume.py) |
+| **Bronze ingestion** | One logical ingest-date batch; append-only Delta tables; `COPY INTO` with `_row_hash`, `_ingested_at`, `_source_file`, and `_ingest_date` | [`load_bronze.py`](src/lakehouse/bronze/load_bronze.py) |
+| **Silver cleansing** | Key deduplication, type coercion, code mapping, invalid-date handling, and deterministic latest-delivery selection | [`models/silver/`](dbt/models/silver/) |
+| **Gold star schema** | Point-in-time product versions, CRM master customers, hash-surrogate keys, and an unknown-product member | [`models/gold/`](dbt/models/gold/) |
+| **Data quality** | Source, schema, uniqueness, accepted-value, reconciliation, and Silver/Gold singular tests | [`dbt/tests/`](dbt/tests/) |
+| **Orchestration** | Airflow lands files and invokes a Databricks job; Lakeflow runs Bronze, then Silver, then Gold | [`lakehouse_ingest.py`](airflow/dags/lakehouse_ingest.py), [`lakehouse_pipeline.job.yml`](resources/lakehouse_pipeline.job.yml) |
+| **Environment isolation** | Local dbt profile targets `dev_nasser`; Lakeflow tasks target `lakehouse_one.silver` and `lakehouse_one.gold` | [`profiles.yml`](dbt/profiles.yml), [`databricks.yml`](databricks.yml) |
 
-Idempotency (safe reruns) and immutability (unchangeable raw data) are separate guarantees the pipeline needs.
+## Pipeline Architecture
 
-#### Immutability
+```text
+CRM CSV + ERP CSV
+        |
+        v
+Immutable Unity Catalog volume: landing/raw
+        |
+        v
+Bronze append-only Delta tables
+        |
+        v
+Silver dbt tables: CRM + ERP cleansing
+        |
+        v
+Gold dbt views: dim_customers + dim_products + fact_sales
+```
 
-Raw data is protected in layers, from who can write to how storage behaves:
+The diagram above reflects the deployed data flow: raw source files become batch-protected landing files, append-only Bronze records, reconciled Silver tables, and a governed Gold star schema.
 
-| Layer | Control | Status |
-| ------- | --------- | -------- |
-| 1. Access | Only the ingestion service principal can write to the volume; the volume is owned by a group, not a person | Planned (currently a personal account) |
-| 2. Processing | The loader verifies every landed file against its manifest and fails on any discrepancy | ✅ Implemented (`verify_batch`) |
-| 3. Bronze tables | `delta.appendOnly = true` on every Bronze table: `INSERT` and `COPY INTO` work; `UPDATE`, `DELETE` and row-changing `MERGE` are refused | ✅ Implemented (set at table creation in `load_bronze`) |
-| 4. Storage | A bucket retention policy (S3 Object Lock, GCS retention, Azure immutable blobs) prevents changes or deletion for a set period | Requires an external volume; not available on managed storage |
+| Pattern / Feature | Application & Impact |
+| :--- | :--- |
+| **Manifest-last landing** | `_manifest.json` is the completion marker; a missing, deleted, or changed file prevents all Bronze loads for the ingest date. |
+| **Pre-flight immutability** | Reusing an ingest date with identical file content is a no-op; changed content is rejected and must be landed under a new date. |
+| **Append-only Bronze** | Delta `appendOnly` prevents `UPDATE`, `DELETE`, and row-changing `MERGE` operations on Bronze tables. |
+| **Deterministic latest delivery** | Silver models deduplicate append-only history with `_ingested_at`, `_row_hash`, and business-key rules so reruns remain reproducible. |
+| **Point-in-time product history** | Source end dates are discarded; end dates are derived from the next start date and normalized to `[valid_from, valid_to]`. |
+| **Test-gated models** | `dbt build` runs model tests; singular tests enforce row counts, valid ranges, non-overlap, unknown-product rules, and relationship integrity. |
+| **All-or-nothing Bronze verification** | [`verify_batch`](src/lakehouse/bronze/load_bronze.py) checks every source manifest before any `COPY INTO` statement is issued. |
+| **Reconciliation tests** | Gold fact row counts match 60,398 Silver order lines, preventing join fan-out or silent row loss. |
 
-#### Idempotency
+## Production Operations & Governance
 
-Each layer is idempotent within its own scope:
+- **Environment isolation:** the local dbt profile writes to `lakehouse_one.dev_nasser`; Lakeflow tasks explicitly write Silver to `lakehouse_one.silver` and Gold to `lakehouse_one.gold`. A separate production bundle target is not yet configured.
+- **Execution order:** Airflow `land_files` → Databricks `lakeflow_pipeline` → Lakeflow `load_bronze` → `load_silver` → `load_gold`.
+- **Retry policy:** Airflow retries the landing task twice with a 2-minute delay and allows only one active DAG run. Lakeflow task dependencies prevent downstream execution after a failed task.
+- **Source-drop behavior:** the logical ingest date comes from Airflow (`{{ ds }}`), not the system clock. Local source data is mounted read-only in the Airflow container.
+- **Credentials:** source code contains no credentials. Local dbt and SDK variables are loaded from environment variables; the Airflow Databricks connection is stored outside this repository.
+- **Current authentication gap:** the workspace examples use a personal Databricks token locally. Moving this to a service principal with ephemeral OAuth/OIDC credentials is required for shared or production execution.
+- **Bronze immutability:** managed Unity Catalog volume storage does not itself guarantee object-lock semantics. External-volume retention policies are the remaining control.
+- **Promotion gap:** dbt currently builds Silver and Gold directly. A failed test fails the job and turns the Airflow run red, but a bad published row may remain visible until the next successful run. The planned WAP pattern is documented in the [Gold architecture note](assets/project_docs/arch_logic_gold.md).
+- **Metadata:** dbt model and column contracts live beside SQL in [`models/`](dbt/models/). Persisted dbt docs or BI registration is not yet deployed.
 
-| Mechanism | Idempotent per | Same date again | Identical file on a new date |
-|-----------|----------------|-----------------|------------------------------|
-| Manifest + checksums (landing) | Ingest date | Skipped | Landed again (new folder) |
-| `COPY INTO` (Bronze) | File path | 0 rows inserted | Loaded again (new path) |
-| Key-based dedup (Silver) | Business key | No change | No change |
+## Data Observability
 
-Verified by landing the same files for 2026-10-21 and 2026-10-22: Bronze doubled (`crm_cust_info`: 36,988 rows, 18,494 distinct `_row_hash`) while Silver stayed at 18,484 customers. Bronze records that the source sent the same content twice, and Silver holds one correct current state.
+| Signal | Observed result | Interpretation |
+| :--- | ---: | :--- |
+| Silver customers | 18,484 | One current row per CRM customer; ERP augmentation does not add CRM-unknown customers |
+| Silver product versions | 397 | One row per product version; product keys can have multiple versions |
+| Silver order lines | 60,398 | One row per order line and one fact row after point-in-time joins |
+| Gold products | 398 | 397 version rows plus the unknown `-1` member |
+| Gold customers | 18,484 | Customer surrogate keys are `xxhash64(customer_id)` |
+| Invalid source end dates | 200 of 397 | Source `prd_end_dt` values end before they start and are ignored |
+| Invalid sales order dates | 19 | Dates at zero, malformed values, or before 1990 are nulled |
+| Placeholder birth dates | 16 | Future ERP birth dates are treated as placeholders and nulled |
+| Bronze rerun replay | 36,988 rows / 18,494 distinct row hashes | Two full deliveries double Bronze, while Silver remains at 18,484 current customers |
+| Customer rows missing grain key | 4 | Bronze source rows without `cst_id` are reported as a warning and excluded from Silver |
+| Unmatched product category | 1 (`CO_PE`) | Gold retains the product with `n/a` category via a left join |
 
----
+Implementation and proof:
 
-### Landing (Ingestion)
+- [Silver model contracts](dbt/models/silver/_silver__models.yml)
+- [Gold model contracts](dbt/models/gold/_gold__models.yml)
+- [Silver singular tests](dbt/tests/silver/)
+- [Gold singular tests](dbt/tests/gold/)
+- [Architecture decisions](assets/project_docs/)
 
-- **Purpose**: move source files into the platform without changing them, and record what arrived.
-- **Code**: `src/lakehouse/landing/load_volume.py`, run by the `land_files` task in `airflow/dags/lakehouse_ingest.py`.
-- **Architectural decisions**: [Landing layer architectural decisions](assets/docs/arch_logic_landing.md)
+## Quickstart & Local Reproduction
 
+```bash
+make setup                                   # Install dependencies and create local env templates
+# Edit .env.local and dbt/.env with workspace credentials before validation
+make auth WORKSPACE_HOST=https://your-workspace.cloud.databricks.com
+make test                                    # Run landing and Bronze unit tests
+make validate                                # Validate the bundle and dbt connection
+make deploy                                  # Deploy the Lakeflow job
+make dbt-build                               # Build dbt models and run tests
+```
 
-### Bronze (Raw Tables)
+After `make setup`, add your Databricks credentials to `.env.local` and `dbt/.env`. Create `airflow/.env` with the Airflow UID, Fernet key, Databricks variables, and `AIRFLOW_CONN_DATABRICKS_DEFAULT`; see [setup instructions](assets/project_docs/setup.md). These files are local-only and must not be committed.
 
-- **Code**: `src/lakehouse/bronze/load_bronze.py`, run as the `load_bronze` wheel task in `resources/lakehouse_pipeline.job.yml`.
-- **Architectural decisions**: [Bronze layer architectural decisions](assets/docs/arch_logic_bronze.md)
-- **Tests**: `uv run python -m unittest discover tests`
+```bash
+make airflow-start                            # Build the image, initialize Airflow, and start services
+```
 
-Trade-off: with daily full-snapshot deliveries, Bronze grows by one full copy per day (FinOps: cents per month at this volume of data).
-Planned fix: once the DAG runs on a schedule, skip files at landing whose checksum matches the previous batch and record them as `unchanged` in the manifest.
+Open `http://localhost:8080`, trigger `lakehouse_ingest`, and pass the logical data date. The DAG lands CRM/ERP files, invokes `lakehouse_pipeline`, waits for completion, and returns red on verification or dbt test failure.
 
-### Silver (Cleansing & Standardisation)
+Backfill one logical date at a time. Identical source content is skipped for an existing date; changed content must use a new ingest date so the history remains immutable.
 
-- **Code**: `dbt/models/silver/{crm,erp}/`, run as the `load_silver` dbt task (`dbt build --select source:bronze path:models/silver`) after `load_bronze`.
-  `dbt build` runs each model's tests, so a failing Silver test stops the job before Gold.
-- **Architectural decisions**: [Silver layer architectural decisions](assets/docs/arch_logic_silver.md)
+The project has no dbt snapshot model; product-version history comes from source records and the derived valid-date ranges.
 
-| Model | Grain | Key rules | Rows |
-|-------|-------|-----------|------|
-| `crm_cust_info` | One row per customer | Rows without `cst_id` excluded (warn test on source); latest `cst_create_date` wins; names trimmed, codes mapped (`M` → `Married`/`Male`) | 18,484 |
-| `crm_prd_info` | One row per product version | `category_id` / `product_key` split from `prd_key`; source end dates ignored (200 of 397 end before they start); `end_date` = next version's start − 1 day, latest version open | 397 |
-| `crm_sales_details` | One row per order line | `yyyyMMdd` dates parsed, invalid or pre-1990 dates null (19); price made positive or derived from sales; `order_total` = quantity × price | 60,398 |
-| `erp_cust_az12` | One row per customer | `NAS` prefix stripped so `customer_key` matches CRM; future birth dates (16 placeholders like 9999-11-20) set to null | 18,484 |
-| `erp_loc_a101` | One row per customer | Hyphens stripped from the key; country codes mapped (`US`/`USA`, `DE`); blanks `'n/a'` | 18,484 |
-| `erp_px_cat_g1v2` | One row per category | Trimmed; `maintenance` as a boolean | 37 |
+## Repository Layout
 
-**Tests**: `unique` + `not_null` on every grain key; `accepted_values` on every mapped column (a missing mapping fails the build instead of leaking a raw code); singular tests for business rules (one open product version, valid date ranges, positive amounts, order before ship before due, one row per order line, Silver-to-Bronze reconciliation); `relationships` between models at `warn` severity.
+```text
+.
+├── src/lakehouse/
+│   ├── landing/       # Volume upload, source contract, SHA-256 manifests
+│   ├── bronze/        # Delta COPY INTO loader and append-only tables
+│   └── utils/         # Configuration and logging
+├── dbt/
+│   ├── models/
+│   │   ├── silver/    # Cleansed, deduplicated CRM/ERP tables
+│   │   └── gold/      # Customer/product dimensions and sales fact
+│   ├── tests/         # Singular reconciliation and business-rule tests
+│   ├── dbt_project.yml
+│   └── profiles.yml
+├── airflow/
+│   ├── dags/          # Manual/triggered landing and Lakeflow orchestration
+│   └── docker-compose.yaml
+├── Makefile           # Local setup, validation, tests, build, and Airflow targets
+├── resources/
+│   └── lakehouse_pipeline.job.yml
+├── assets/
+│   ├── images/        # Architecture diagram
+│   └── project_docs/  # Layer decisions and operator setup
+├── tests/             # Unit tests with fake volume and Spark interfaces
+├── databricks.yml     # Databricks Asset Bundle configuration
+└── pyproject.toml     # Python 3.12 package and dependencies
+```
 
-**Known warnings** (reported on every run, by design):
-- 4 Bronze `crm_cust_info` rows without `cst_id`.
-- 19 sales rows without a valid `order_date`.
-- Product category `CO_PE` has no match in `erp_px_cat_g1v2`; Gold keeps those products with a left join and `'n/a'` category.
-
-### Gold (Star Schema)
-
-- **Code**: `dbt/models/gold/`, run as the `load_gold` dbt task (`dbt build --select path:models/gold`) after `load_silver`.
-- **Architectural decisions**: [Gold layer architectural decisions](assets/docs/arch_logic_gold.md)
-
-| Model | Grain | Key | Notes | Rows |
-|-------|-------|-----|-------|---------------|
-| `dim_customers` | One row per customer | `customer_sk = xxhash64(customer_id)` | CRM master; ERP birth date, country, and gender fallback | 18,484 |
-| `dim_products` | One row per product version | `product_sk = xxhash64(product_id)` | `valid_from` / `valid_to` for point-in-time joins; unknown member `-1` | 398 (397 + unknown) |
-| `fact_sales` | One row per order line | `order_number` + `product_sk` | Product version valid on the order date; 19 sales without a valid date use the unknown product | 60,398 |
-
-**Tests**:
-
-| Test | Catches |
-| ------ | --------- |
-| `unique` + `not_null` on `customer_sk`, `product_sk`, `customer_id` | Duplicate or missing keys |
-| `relationships` from the fact to each dimension (error severity) | Facts pointing at a dimension row that doesn't exist |
-| `fact_sales_row_count` (fact rows = Silver order lines) | Fan-out from the point-in-time join, and rows dropped by joins |
-| `dim_products_no_overlapping_versions` | The cause of fan-out: two versions of a product valid on the same day |
-| `fact_sales_unknown_product_only_without_date` | The unknown product being used for a sale that has a valid date (a missing version) |
-
-**Known gap**: dbt builds a Silver table before testing it, and Gold views read Silver directly, so data that fails a Silver test is visible through Gold until it is fixed. The job fails and Airflow goes red, so the failure is seen, but consumers aren't protected.
-
-**Planned Fix**: Write, Audit, Publish (WAP) pattern.
-The dbt task first builds every layer into `*_audit` schemas with `--vars '{audit: true}'` (a `generate_schema_name` switch) and runs every test; only if all pass does a second command rebuild the real `silver` and `gold` schemas. Consumers get no access to the audit schemas. Cost: transformations run twice, which is seconds at this volume. At larger scale, publishing version-pinned views (`VERSION AS OF`) of the audited tables avoids the second run.
-
----
-
-### Useful Links
-
-[Setup Instructions](assets/docs/setup.md)
-[Troubleshooting](assets/docs/debug.md)
+*Dataset context: two-system CRM/ERP CSV sample derived from the [SQL Server warehouse project](https://github.com/nasser-kiti/warehouse-project-local).*
