@@ -2,7 +2,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)](https://www.python.org/) [![Databricks](https://img.shields.io/badge/Databricks-FF3621?logo=databricks&logoColor=white)](https://www.databricks.com/)  [![dbt](https://img.shields.io/badge/dbt-FF694B?logo=dbt&logoColor=white)](https://docs.getdbt.com/)  [![Airflow](https://img.shields.io/badge/Airflow-017CEE?logo=apache-airflow&logoColor=white)](https://airflow.apache.org/)
 
-![Data architecture diagram](assets/images/arch_diagram.png)
+![Data architecture diagram](images/arch_diagram.png)
 
 This lakehouse rebuilds a two-system CRM/ERP warehouse on Databricks. It lands 6 CSV files for a logical ingest date, verifies them by SHA-256, loads immutable Bronze Delta tables, and publishes 18,484 customers and 60,398 order lines through a governed Gold star schema.
 
@@ -63,13 +63,10 @@ This lakehouse rebuilds a two-system CRM/ERP warehouse on Databricks. It lands 6
 | Customer rows missing grain key | 4 | Bronze source rows without `cst_id` are reported as a warning and excluded from Silver |
 | Unmatched product category | 1 (`CO_PE`) | Gold retains the product with `n/a` category via a left join |
 
-Implementation and proof:
+## Documentation
 
-- [Silver model contracts](dbt/models/silver/_silver__models.yml)
-- [Gold model contracts](dbt/models/gold/_gold__models.yml)
-- [Silver singular tests](dbt/tests/silver/)
-- [Gold singular tests](dbt/tests/gold/)
-- [Architecture decisions](assets/project_docs/)
+[dbt lineage and tests](https://docs.getdbt.com/docs/introduction)
+[Architecture decisions](https://docs.databricks.com/data-engineering/)
 
 ## Quickstart & Local Reproduction
 
