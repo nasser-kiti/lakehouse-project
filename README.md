@@ -65,8 +65,8 @@ This lakehouse rebuilds a two-system CRM/ERP warehouse on Databricks. It lands 6
 
 ## Documentation
 
-[dbt lineage and tests](https://docs.getdbt.com/docs/introduction)
-[Architecture decisions](https://docs.databricks.com/data-engineering/)
+1. [dbt lineage and tests](https://nasser-kiti.github.io/lakehouse-project/)
+2. [Architecture decisions](https://docs.databricks.com/data-engineering/)
 
 ## Quickstart & Local Reproduction
 
