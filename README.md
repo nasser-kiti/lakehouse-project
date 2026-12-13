@@ -64,9 +64,7 @@ This lakehouse rebuilds a two-system CRM/ERP warehouse on Databricks. It lands 6
 | Unmatched product category | 1 (`CO_PE`) | Gold retains the product with `n/a` category via a left join |
 
 ## Documentation
-
-1. [dbt lineage and tests](https://nasser-kiti.github.io/lakehouse-project/)
-2. [Architecture decisions](https://docs.databricks.com/data-engineering/)
+[dbt lineage and tests](https://nasser-kiti.github.io/lakehouse-project/)
 
 ## Quickstart & Local Reproduction
 
